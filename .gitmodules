@@ -1,0 +1,3 @@
+[submodule "lutron-flipper"]
+	path = lutron-flipper
+	url = https://github.com/EerierGosling/lutron-flipper
