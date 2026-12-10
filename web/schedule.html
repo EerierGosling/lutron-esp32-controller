@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Schedule</title>
+<style>
+  :root { color-scheme: dark; --red: red; --white: #fff; --line: #888; --dim: #444; }
+  body { margin: 0; background: #000; color: var(--red);
+         font: 18px/1.4 "Times New Roman", Times, serif; font-variant-numeric: tabular-nums; }
+  main { max-width: 360px; margin: 0 auto; padding: 32px 16px; }
+  h1 { font-size: 40px; font-weight: bold; margin: 0 0 8px; }
+  .note { margin: 0; font-style: italic; }
+  #today { margin-bottom: 20px; color: var(--white); font-style: normal; }
+  button { font: inherit; font-weight: bold; padding: 14px; border-radius: 0;
+           border: 2px solid var(--white); background: #000; color: var(--white); cursor: pointer;
+           -webkit-tap-highlight-color: transparent; }
+  button:active, button[aria-pressed=true] { background: var(--white); color: #000; }
+  button:disabled { opacity: .4; cursor: default; }
+
+  /* Week overview: one bar per day, midnight to midnight, shaded by brightness. Read-only;
+   * tapping a block opens the time that set it. */
+  .day { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+  .dname { flex: 0 0 34px; font-size: 15px; }
+  .day.today .dname { color: var(--white); font-weight: bold; }
+  .bar { position: relative; flex: 1; height: 26px; border: 1px solid var(--line); cursor: pointer;
+         -webkit-tap-highlight-color: transparent; }
+  .grid { position: absolute; top: 0; bottom: 0; width: 1px; background: #333; }
+  .blk { position: absolute; top: 0; bottom: 0; overflow: hidden; pointer-events: none;
+         font-size: 13px; line-height: 26px; text-align: center; white-space: nowrap; }
+  .blk.start { border-left: 1px solid #000; }
+  .blk.picked { outline: 2px solid var(--red); outline-offset: -2px; }
+  .now { position: absolute; top: -5px; bottom: -5px; width: 0; margin-left: -1px;
+         border-left: 2px solid var(--red); pointer-events: none; }
+  .hours { position: relative; flex: 1; height: 18px; font-size: 13px; color: var(--line); }
+  .hours span { position: absolute; transform: translateX(-50%); }
+  .hours span:first-child { transform: none; }
+  .hours span:last-child { transform: translateX(-100%); }
+
+  /* The list of times, like an alarm clock. */
+  #list { margin-top: 28px; border-top: 2px solid var(--line); }
+  .item { display: flex; align-items: center; width: 100%; padding: 14px 4px; text-align: left;
+          border: 0; border-bottom: 1px solid var(--dim); font-weight: normal; color: var(--red); }
+  .item:active { background: #222; color: var(--red); }
+  .item .t { font-size: 30px; font-weight: bold; color: var(--white); }
+  .item .ap { font-size: 16px; margin-left: 3px; color: var(--white); }
+  .item .d { display: block; font-size: 16px; }
+  .item .lv { margin-left: auto; font-size: 24px; font-weight: bold; color: var(--white); }
+  .item .lv.off { color: var(--line); }
+  .empty { padding: 20px 4px; font-style: italic; border-bottom: 1px solid var(--dim); margin: 0; }
+  #add { display: block; width: 100%; margin-top: 16px; }
+
+  /* The editor opens in place of the row being edited (or below the list for a new one). */
+  #editor { padding: 12px 0 20px; border-bottom: 2px solid var(--white); }
+  .lbl { display: flex; justify-content: space-between; margin: 18px 0 8px; }
+  .lbl span { color: var(--white); }
+  input[type=time] { width: 100%; box-sizing: border-box; font: inherit; font-size: 32px; font-weight: bold;
+                     padding: 4px 10px; border-radius: 0; border: 2px solid var(--white);
+                     background: #000; color: var(--white); }
+  .lvl { display: flex; align-items: center; gap: 12px; }
+  .lvl button { padding: 8px 14px; }
+  input[type=range] { flex: 1; margin: 0; accent-color: var(--red); }
+  input[type=range].off { opacity: .35; }
+  .pick { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+  .pick button { padding: 10px 4px; font-size: 16px; }
+  .days { display: flex; gap: 4px; margin-top: 8px; }
+  .days button { flex: 1; padding: 8px 0; font-size: 15px; }
+  #warn { min-height: 0; margin: 14px 0 0; color: var(--white); font-style: italic; }
+  #warn:empty { margin: 0; }
+  .row { display: flex; gap: 10px; margin-top: 18px; }
+  .row button { flex: 1; }
+  #del { display: block; margin: 18px auto 0; padding: 4px; border: 0; font-weight: normal;
+         color: var(--red); text-decoration: underline; }
+  #del:active { background: none; }
+
+  #status { min-height: 1.4em; margin-top: 12px; font-style: italic; }
+  .foot { margin: 40px 0 0; text-align: center; font-size: 15px; }
+  .foot a { color: var(--line); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Schedule</h1>
+  <p class="note" id="clock">Loading…</p>
+  <p class="note" id="today"></p>
+  <div id="week"></div>
+  <div id="list"></div>
+  <div id="editor" hidden>
+    <input id="time" type="time" aria-label="Time">
+    <p class="lbl">Brightness <span id="pct"></span></p>
+    <div class="lvl">
+      <button id="off" aria-pressed="false">Off</button>
+      <input id="level" type="range" min="5" max="100" step="5" aria-label="Brightness">
+    </div>
+    <p class="lbl">Repeat</p>
+    <div class="pick" id="presets"></div>
+    <div class="days" id="days"></div>
+    <p id="warn"></p>
+    <div class="row">
+      <button id="cancel">Cancel</button>
+      <button id="save">Save</button>
+    </div>
+    <button id="del">Delete this time</button>
+  </div>
+  <button id="add">+ Add a time</button>
+  <div id="status"></div>
+  <p class="foot"><a href="/">back to lights</a></p>
+</main>
+<script>
+  /* The schedule is a list of times: { minute: since midnight, days: bit 0 = Sunday ..
+   * bit 6 = Saturday, level: brightness 0-100 on the control page's slider scale, 0 = off }.
+   * Each one holds until the next, so the chart shows what the lights are doing.
+   * Only one time per day per minute: saving over one takes those days off the old one. */
+  const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+  const SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const PRESETS = [["Every day", 127], ["Weekdays", 62], ["Weekends", 65]];
+  const MAX = 24; /* MAX_SCHEDULE in the sketch */
+
+  const $ = id => document.getElementById(id);
+  const clock = $("clock"), today = $("today"), week = $("week"), list = $("list"), status = $("status");
+  const editor = $("editor"), time = $("time"), level = $("level"), off = $("off"), pct = $("pct");
+  const presets = $("presets"), days = $("days"), warn = $("warn");
+  const save = $("save"), cancel = $("cancel"), del = $("del"), add = $("add");
+
+  let entries = [];
+  let now = null;   /* controller's clock: { day, minute }, or null if not set yet */
+  let draft = null; /* the time being edited: { orig: entry or null if new, minute, days, level, on } */
+
+  const pad = n => String(n).padStart(2, "0");
+  const toInput = m => pad(Math.floor(m / 60)) + ":" + pad(m % 60);
+  const fromInput = v => { const [h, m] = v.split(":").map(Number); return h * 60 + m; };
+  const clockParts = m => { const h = Math.floor(m / 60); return [(h % 12 || 12) + ":" + pad(m % 60), h < 12 ? "AM" : "PM"]; };
+  const fmt = m => clockParts(m).join(" ");
+  const levelName = l => l === 0 ? "Off" : l + "%";
+  const byTime = (a, b) => a.minute - b.minute || a.days - b.days;
+
+  /* "Every day", "Weekdays", "Saturdays", "Mon–Wed, Fri" ... */
+  function daysText(mask) {
+    for (const [name, m] of PRESETS) if (mask === m) return name;
+    const ds = [0, 1, 2, 3, 4, 5, 6].filter(d => mask >> d & 1);
+    if (ds.length === 1) return DAY_NAMES[ds[0]] + "s";
+    const parts = [];
+    for (let i = 0; i < ds.length;) {
+      let j = i;
+      while (j + 1 < ds.length && ds[j + 1] === ds[j] + 1) j++;
+      parts.push(j - i >= 2 ? SHORT[ds[i]] + "–" + SHORT[ds[j]] : ds.slice(i, j + 1).map(d => SHORT[d]).join(", "));
+      i = j + 1;
+    }
+    return parts.join(", ");
+  }
+
+  /* The controller's reply: "now <day> <minute>" (or "now -"), then "<minute> <days> <level>" lines. */
+  function parse(text) {
+    const lines = text.trim().split("\n");
+    const head = lines.shift().split(" ");
+    now = head[1] === "-" ? null : { day: Number(head[1]), minute: Number(head[2]) };
+    return lines.filter(l => l.trim()).map(l => {
+      const [minute, days, level] = l.trim().split(/\s+/).map(Number);
+      return { minute, days, level };
+    });
+  }
+
+  /* ---- the draft applied to the schedule */
+
+  /* Other times the draft would land on: same minute, overlapping days. */
+  const clashes = d => entries.filter(e => e !== d.orig && e.minute === d.minute && (e.days & d.days));
+
+  /* The schedule as it would be after saving the draft. Clashing times lose the draft's days
+   * (and go away if that leaves none). Trimmed copies remember their original in `from`. */
+  function withDraft(d) {
+    const out = [];
+    for (const e of entries) {
+      if (e === d.orig) continue;
+      const left = e.minute === d.minute ? e.days & ~d.days : e.days;
+      if (left === e.days) out.push(e);
+      else if (left) out.push({ ...e, days: left, from: e });
+    }
+    out.push({ minute: d.minute, days: d.days, level: d.on ? d.level : 0, isDraft: true });
+    return out;
+  }
+
+  /* ---- the week chart */
+
+  function el(tag, cls, text) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+  }
+
+  /* Splits the week into blocks between times. Before the week's first time, the lights
+   * are wherever Saturday night's last time left them. */
+  function blocks(list) {
+    const events = [];
+    list.forEach(e => {
+      for (let d = 0; d < 7; d++) if (e.days & (1 << d)) events.push({ t: d * 1440 + e.minute, e });
+    });
+    events.sort((a, b) => a.t - b.t);
+    let cur = events.length ? events[events.length - 1].e : null;
+    let i = 0;
+    const out = [];
+    for (let d = 0; d < 7; d++) {
+      const row = [], dayStart = d * 1440, dayEnd = dayStart + 1440;
+      let start = dayStart;
+      while (start < dayEnd) {
+        let fresh = false;
+        while (i < events.length && events[i].t <= start) { cur = events[i++].e; fresh = true; }
+        const end = i < events.length ? Math.min(events[i].t, dayEnd) : dayEnd;
+        row.push({ from: start - dayStart, to: end - dayStart, level: cur ? cur.level : 0, src: cur, fresh });
+        start = end;
+      }
+      out.push(row);
+    }
+    return out;
+  }
+
+  function drawChart() {
+    const shown = draft && draft.days ? withDraft(draft) : entries;
+    const rows = blocks(shown);
+    week.textContent = "";
+    rows.forEach((row, d) => {
+      const line = el("div", "day" + (now && now.day === d ? " today" : ""));
+      const bar = el("div", "bar");
+      [25, 50, 75].forEach(x => { const g = el("div", "grid"); g.style.left = x + "%"; bar.append(g); });
+      row.forEach(b => {
+        const s = el("div", "blk" + (b.fresh ? " start" : "") + (b.src && b.src.isDraft ? " picked" : ""));
+        s.style.left = (b.from / 1440 * 100) + "%";
+        s.style.width = ((b.to - b.from) / 1440 * 100) + "%";
+        if (b.level > 0) {
+          const a = 0.2 + 0.8 * b.level / 100;
+          s.style.background = "rgba(255,255,255," + a + ")";
+          s.style.color = a > 0.55 ? "#000" : "#fff";
+          if (b.to - b.from >= 150) s.textContent = b.level + "%";
+        }
+        bar.append(s);
+      });
+      if (now && now.day === d) {
+        const m = el("div", "now");
+        m.style.left = (now.minute / 1440 * 100) + "%";
+        bar.append(m);
+      }
+      /* Tapping a block opens the time that started it. */
+      bar.onclick = ev => {
+        const r = bar.getBoundingClientRect();
+        const m = (ev.clientX - r.left) / r.width * 1440;
+        const b = row.find(b => b.from <= m && m < b.to);
+        const src = b && b.src && !b.src.isDraft ? (b.src.from || b.src) : null;
+        if (src) { openEntry(src); editor.scrollIntoView({ block: "center", behavior: "smooth" }); }
+      };
+      line.append(el("span", "dname", SHORT[d]), bar);
+      week.append(line);
+    });
+    const axis = el("div", "day"), hours = el("div", "hours");
+    ["12 AM", "6 AM", "noon", "6 PM", "12 AM"].forEach((h, k) => {
+      const l = el("span", null, h);
+      l.style.left = (k * 25) + "%";
+      hours.append(l);
+    });
+    axis.append(el("span", "dname"), hours);
+    week.append(axis);
+  }
+
+  /* ---- the list */
+
+  function drawList() {
+    list.textContent = "";
+    const sorted = entries.slice().sort(byTime);
+    if (!sorted.length && !draft) list.append(el("p", "empty", "Nothing scheduled yet."));
+    for (const e of sorted) {
+      if (draft && draft.orig === e) { list.append(editor); continue; }
+      const row = el("button", "item");
+      const [t, ap] = clockParts(e.minute);
+      const left = el("span");
+      left.append(el("span", "t", t), el("span", "ap", ap), el("span", "d", daysText(e.days)));
+      row.append(left, el("span", "lv" + (e.level ? "" : " off"), levelName(e.level)));
+      row.onclick = () => openEntry(e);
+      list.append(row);
+    }
+    if (draft && !draft.orig) list.append(editor);
+    editor.hidden = !draft;
+    add.hidden = !!draft;
+    add.disabled = entries.length >= MAX;
+    add.textContent = entries.length >= MAX ? "Full (" + MAX + " times max)" : "+ Add a time";
+  }
+
+  /* ---- the editor */
+
+  /* Shortcuts that set the day buttons below them. */
+  const presetButtons = PRESETS.map(([name, mask]) => {
+    const b = el("button", null, name);
+    b.onclick = () => { draft.days = mask; update(); };
+    presets.append(b);
+    return [b, mask];
+  });
+  const dayButtons = SHORT.map((name, d) => {
+    const b = el("button", null, name.slice(0, 2));
+    b.setAttribute("aria-label", DAY_NAMES[d]);
+    b.onclick = () => { draft.days ^= 1 << d; update(); };
+    days.append(b);
+    return b;
+  });
+
+  function openEntry(e) {
+    draft = { orig: e, minute: e.minute, days: e.days, level: e.level || 20, on: e.level > 0 };
+    status.textContent = "";
+    render();
+  }
+
+  /* A new time starts an hour after the controller's clock (7:00 AM if it's not set), every day, at 20%. */
+  add.onclick = () => {
+    const minute = now ? (Math.floor(now.minute / 60) + 1) % 24 * 60 : 7 * 60;
+    draft = { orig: null, minute, days: 127, level: 20, on: true };
+    status.textContent = "";
+    render();
+    editor.scrollIntoView({ block: "center", behavior: "smooth" });
+  };
+
+  /* Fills the editor from the draft and says what saving would do. */
+  function fillEditor() {
+    if (!draft) return;
+    if (document.activeElement !== time) time.value = toInput(draft.minute);
+    level.value = draft.level;
+    level.classList.toggle("off", !draft.on);
+    off.setAttribute("aria-pressed", String(!draft.on));
+    pct.textContent = draft.on ? draft.level + "%" : "Off";
+    presetButtons.forEach(([b, mask]) => b.setAttribute("aria-pressed", String(draft.days === mask)));
+    dayButtons.forEach((b, d) => b.setAttribute("aria-pressed", String(!!(draft.days >> d & 1))));
+    del.hidden = !draft.orig;
+
+    const hits = draft.days ? clashes(draft) : [];
+    if (!draft.days) {
+      warn.textContent = "Pick at least one day.";
+    } else if (hits.length) {
+      warn.textContent = "Already at " + fmt(draft.minute) + ": " +
+        hits.map(h => levelName(h.level) + " on " + daysText(h.days & draft.days)).join("; ") +
+        ". Saving replaces it.";
+    } else {
+      warn.textContent = "";
+    }
+    save.textContent = hits.length ? "Replace" : "Save";
+    save.disabled = !draft.days;
+  }
+
+  function render() { drawList(); fillEditor(); drawChart(); showClock(); }
+  function update() { fillEditor(); drawChart(); }
+
+  time.oninput = time.onchange = () => { if (time.value) { draft.minute = fromInput(time.value); update(); } };
+  level.oninput = () => { draft.level = Number(level.value); draft.on = true; update(); };
+  off.onclick = () => { draft.on = !draft.on; update(); };
+  cancel.onclick = () => { draft = null; render(); };
+  save.onclick = () => {
+    const next = withDraft(draft).map(({ minute, days, level }) => ({ minute, days, level }));
+    if (next.length > MAX) { warn.textContent = "That's more than " + MAX + " times. Delete one first."; return; }
+    entries = next;
+    draft = null;
+    render();
+    send();
+  };
+  del.onclick = () => {
+    entries.splice(entries.indexOf(draft.orig), 1);
+    draft = null;
+    render();
+    send();
+  };
+
+  /* ---- clock, saving, loading */
+
+  function showClock() {
+    clock.textContent = now
+      ? "It's " + DAY_NAMES[now.day] + ", " + fmt(now.minute) + " on the controller."
+      : "The controller's clock isn't set yet (it gets the time over the internet).";
+    today.textContent = "";
+    if (!now) return;
+    const todays = entries.filter(e => e.days >> now.day & 1).sort(byTime);
+    today.textContent = todays.length
+      ? "Today: " + todays.map(e => (e.level ? e.level + "%" : "off") + " at " + fmt(e.minute)).join(", ") + "."
+      : "Nothing scheduled today.";
+  }
+
+  async function send() {
+    status.textContent = "Saving…";
+    const body = entries.map(e => e.minute + " " + e.days + " " + e.level).join("\n") + "\n";
+    try {
+      const r = await fetch("/schedule/data", { method: "POST", body });
+      const text = await r.text();
+      if (!r.ok) { status.textContent = "Not saved: " + text.trim(); return load(); }
+      /* The reply is the schedule as saved. Keep our objects if an edit is open, since it points at one. */
+      if (draft) parse(text); else entries = parse(text);
+      status.textContent = "Saved.";
+    } catch (err) {
+      status.textContent = "Couldn't reach the controller, not saved. Are you on the same WiFi?";
+    }
+    if (!draft) render(); else { drawChart(); showClock(); }
+  }
+
+  async function load() {
+    try {
+      entries = parse(await (await fetch("/schedule/data")).text());
+      render();
+    } catch (err) {
+      clock.textContent = "";
+      status.textContent = "Couldn't reach the controller. Are you on the same WiFi?";
+    }
+  }
+
+  /* Keep the controller time fresh while the page is open. */
+  setInterval(async () => {
+    try { parse(await (await fetch("/schedule/data")).text()); showClock(); drawChart(); } catch (err) {}
+  }, 30000);
+
+  load();
+</script>
+</body>
+</html>

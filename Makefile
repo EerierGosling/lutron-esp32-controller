@@ -16,7 +16,9 @@ BUILD := build
 # arduino-cli wants the folder named like the .ino, and this repo's folder is lutron-esp32
 # (dash), so build from a copy in a folder with the right name.
 SKETCH := $(BUILD)/lutron_esp32
-SOURCES := lutron_esp32.ino cca_codec.c krotus_png.h wifi_secrets.h
+SOURCES := lutron_esp32.ino cca_codec.c wifi_secrets.h
+# The web pages and image are compiled in with #embed; this is where the compiler finds them.
+EMBED := --build-property "compiler.cpp.extra_flags=--embed-dir=$(CURDIR)/web"
 ESP32_INDEX := https://espressif.github.io/arduino-esp32/package_esp32_index.json
 
 # esptool ships with the esp32 core; use the newest one installed.
@@ -33,9 +35,9 @@ setup:
 
 compile: wifi_secrets.h
 	@test -f lutron-flipper/cca_codec.h || { echo "lutron-flipper is empty: git submodule update --init"; exit 1; }
-	mkdir -p $(SKETCH)
+	rm -rf $(SKETCH) && mkdir -p $(SKETCH)
 	rsync -a --delete lutron-flipper $(SOURCES) $(SKETCH)/
-	arduino-cli compile --fqbn $(FQBN) --build-path $(BUILD)/out $(SKETCH)
+	arduino-cli compile --fqbn $(FQBN) $(EMBED) --build-path $(BUILD)/out $(SKETCH)
 
 flash upload: compile port
 	arduino-cli upload --fqbn $(FQBN) --input-dir $(BUILD)/out -p $(PORT) $(SKETCH)

@@ -7,18 +7,25 @@
  *   list            show the zones and radios
  *   on              every zone on (100%)
  *   off             every zone off
- *   level 40        every zone to 40% (0-100)
+ *   level 40        every zone to 40% brightness (0-100, perceptual; see brightness_to_dimmer)
+ *   raw 40          every zone's dimmer to exactly 40%, no curve
  *   repeats 30      send 30 copies of each command per zone per radio (default 20, max 50)
  *   sniff          start/stop printing every Lutron packet heard (like the Flipper's sniff)
  *   sniff 2        same, but listen on radio 2 instead of radio 1
  *   bad             while sniffing, also show packets whose CRC failed (off by default)
  *
- * Over WiFi (the board joins the network set in wifi_secrets.h and prints its IP), open
- * http://lutron.local/ or http://<that IP>/ for a simple control page: On, Off and a brightness slider. The same
- * commands also work as URLs, where the path is the command and the reply is plain text:
- *   curl http://lutron.local/on        curl http://lutron.local/level/40
- *   curl http://lutron.local/sniff     curl http://lutron.local/log   (recent sniffed packets)
+ * Over WiFi (the board joins the network set in wifi_secrets.h and prints its IP; `wifi`
+ * over serial prints it again), open http://<that IP>/ for a simple control page: On, Off and
+ * a brightness slider. The same commands also work as URLs, where the path is the command and
+ * the reply is plain text:
+ *   curl http://<IP>/on        curl http://<IP>/level/40
+ *   curl http://<IP>/sniff     curl http://<IP>/log   (recent sniffed packets)
  * There is no password on the web server: anyone on the same network can use it.
+ *
+ * Schedule: http://<IP>/schedule (linked at the bottom of the control page) sets
+ * times for the lights to turn on, off or dim, on chosen days of the week. The board gets
+ * the time over the internet (NTP), keeps the schedule in flash, and runs it by itself.
+ * `schedule` over serial prints it.
  *
  * Every command goes out through every radio that answered at boot. The radios take turns
  * (module 1, then module 2, inside the same 75 ms frame) rather than keying up together,
@@ -34,15 +41,17 @@
 #include <SPI.h>
 #include <WiFi.h>
 #include <WebServer.h>
-#include <ESPmDNS.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <Preferences.h>
+#include <StreamString.h>
+#include <time.h>
+#include "esp_sntp.h"
+#include "esp_netif_net_stack.h"
+#include "lwip/dhcp.h"
 #include "lutron-flipper/cca_codec.h"
-#include "krotus_png.h" /* the image on the control page */
 #include "wifi_secrets.h" /* WIFI_SSID / WIFI_PASSWORD: the network to join */
 static_assert(sizeof(WIFI_SSID) > 1, "set WIFI_SSID in wifi_secrets.h");
-
-/* The board answers at http://lutron.local/ (mDNS) as well as its IP address. */
-#define MDNS_NAME "lutron"
-#define LOCAL_HOSTNAME MDNS_NAME ".local"
 
 /* ------------------------------------------------------------------ your setup */
 
@@ -80,6 +89,26 @@ static const ViveZone ZONES[] = {
     {"hub 017F0211", {0x01, 0x7F, 0x02, 0x11}, 0x42},
 };
 static const size_t N_ZONES = sizeof(ZONES) / sizeof(ZONES[0]);
+
+/* Time zone for the schedule, as a POSIX TZ string. This one is US Eastern with daylight
+ * saving; others: "CST6CDT,M3.2.0,M11.1.0", "PST8PDT,M3.2.0,M11.1.0", "GMT0BST,M3.5.0/1,M10.5.0". */
+#define TIME_ZONE "EST5EDT,M3.2.0,M11.1.0"
+
+/* Making sure every light follows the schedule. When a scheduled time comes up, its command
+ * goes out SCHEDULE_PULSES times, SCHEDULE_PULSE_GAP_S seconds apart (each one a full burst of
+ * `repeats` copies), in case a light missed one. Between times, the level the schedule calls
+ * for right now is sent again every SCHEDULE_REFRESH_MIN minutes (0 turns that off), and once
+ * at boot as soon as the clock is set. Using on/off/level by hand (page, serial or curl)
+ * stops the refreshes and any pulses still to come, until the next scheduled time takes over. */
+#define SCHEDULE_PULSES 3
+#define SCHEDULE_PULSE_GAP_S 15
+#define SCHEDULE_REFRESH_MIN 10
+
+/* Brightness curve. `level` (the page's slider, the schedule, serial, curl) takes perceived
+ * brightness, not the dimmer's level: eyes notice changes in dim light far more than near
+ * full, so the dimmer level grows exponentially with it. With 10:
+ * 0 -> 0%, 5 -> 1%, 20 -> 7%, 25 -> 9%, 50 -> 24%, 75 -> 51%, 100 -> 100%. Bigger bends harder. */
+static const float BRIGHTNESS_CURVE = 10.0f;
 
 /* Same defaults as the Flipper app. */
 static const uint32_t FREQ_HZ = 433602844; /* Lutron channel 26 */
@@ -547,7 +576,210 @@ static void sniff_stop(Print& out) {
     sniff_radio = nullptr;
 }
 
+/* ------------------------------------------------------------------ schedule */
+
+/* Each entry sets every zone to `level` at `minute` (since local midnight) on the days in
+ * `days` (bit 0 = Sunday ... bit 6 = Saturday, like tm_wday). Kept in flash (NVS), so it
+ * survives resets and reflashing. */
+struct ScheduleEntry {
+    uint16_t minute;
+    uint8_t days;
+    uint8_t level;
+};
+static const size_t MAX_SCHEDULE = 24;
+static ScheduleEntry schedule[MAX_SCHEDULE];
+static size_t schedule_count = 0;
+static Preferences prefs;
+static const char* DAY_NAMES[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+
+/* True after on/off/level was used by hand; the next scheduled time clears it. While set, the
+ * schedule doesn't refresh or re-pulse, so it won't undo what was set by hand. */
+static bool manual_override = false;
+static uint8_t pulses_left = 0; /* repeat sends still to go for the last scheduled time */
+
+static void schedule_load() {
+    prefs.begin("lutron", false);
+    schedule_count = 0;
+    if(!prefs.isKey("schedule")) return;
+    size_t n = prefs.getBytesLength("schedule") / sizeof(ScheduleEntry);
+    if(n > MAX_SCHEDULE) n = MAX_SCHEDULE;
+    schedule_count = prefs.getBytes("schedule", schedule, n * sizeof(ScheduleEntry)) / sizeof(ScheduleEntry);
+}
+
+static void schedule_save() {
+    if(schedule_count == 0) {
+        prefs.remove("schedule");
+    } else {
+        prefs.putBytes("schedule", schedule, schedule_count * sizeof(ScheduleEntry));
+    }
+}
+
+/* Local time, or false while the clock hasn't been set over NTP yet. */
+static bool clock_now(struct tm& t) {
+    time_t now = time(nullptr);
+    if(now < 1700000000) return false; /* still counting from 1970 */
+    localtime_r(&now, &t);
+    return true;
+}
+
+/* Replaces the schedule from lines of "<minute> <days> <level>" (what /schedule/data takes). */
+static bool schedule_parse(const String& body, String& err) {
+    ScheduleEntry parsed[MAX_SCHEDULE];
+    size_t n = 0;
+    int start = 0;
+    while(start < (int)body.length()) {
+        int end = body.indexOf('\n', start);
+        if(end < 0) end = body.length();
+        String line = body.substring(start, end);
+        start = end + 1;
+        line.trim();
+        if(line.length() == 0) continue;
+        int minute, days, level;
+        if(sscanf(line.c_str(), "%d %d %d", &minute, &days, &level) != 3 || minute < 0 ||
+           minute >= 24 * 60 || days < 0 || days > 0x7F || level < 0 || level > 100) {
+            err = "bad schedule line: " + line;
+            return false;
+        }
+        if(n == MAX_SCHEDULE) {
+            err = "too many times (max " + String(MAX_SCHEDULE) + ")";
+            return false;
+        }
+        parsed[n++] = {(uint16_t)minute, (uint8_t)days, (uint8_t)level};
+    }
+    /* Two changes at the same minute on the same day would leave which one wins up to their
+     * order, which is impossible to read on the page; refuse them. */
+    for(size_t i = 0; i < n; i++) {
+        for(size_t j = i + 1; j < n; j++) {
+            uint8_t both = parsed[i].minute == parsed[j].minute ? (parsed[i].days & parsed[j].days) : 0;
+            if(!both) continue;
+            int d = 0;
+            while(!(both & (1 << d))) d++;
+            char buf[64];
+            snprintf(buf, sizeof(buf), "two changes on %s at %02u:%02u", DAY_NAMES[d],
+                     (unsigned)(parsed[i].minute / 60), (unsigned)(parsed[i].minute % 60));
+            err = buf;
+            return false;
+        }
+    }
+    /* Keep it in time order (insertion sort; a couple dozen entries at most). */
+    for(size_t i = 1; i < n; i++) {
+        for(size_t j = i; j > 0 && parsed[j].minute < parsed[j - 1].minute; j--) {
+            ScheduleEntry tmp = parsed[j];
+            parsed[j] = parsed[j - 1];
+            parsed[j - 1] = tmp;
+        }
+    }
+    memcpy(schedule, parsed, n * sizeof(ScheduleEntry));
+    schedule_count = n;
+    schedule_save();
+    return true;
+}
+
+/* First line "now <weekday 0-6> <minute>" (or "now -" if the clock isn't set), then one
+ * "<minute> <days> <level>" line per entry. */
+static void schedule_write(Print& out) {
+    struct tm t;
+    if(clock_now(t)) {
+        out.printf("now %d %d\n", t.tm_wday, t.tm_hour * 60 + t.tm_min);
+    } else {
+        out.println("now -");
+    }
+    for(size_t i = 0; i < schedule_count; i++) {
+        out.printf("%u %u %u\n", (unsigned)schedule[i].minute, (unsigned)schedule[i].days, (unsigned)schedule[i].level);
+    }
+}
+
+static void print_clock(Print& out) {
+    struct tm t;
+    if(clock_now(t)) {
+        char buf[40];
+        strftime(buf, sizeof(buf), "%a %Y-%m-%d %H:%M:%S %Z", &t);
+        out.printf("  clock: %s\n", buf);
+    } else {
+        out.println("  clock: not set yet (waiting for NTP)");
+    }
+}
+
+static void print_schedule(Print& out) {
+    print_clock(out);
+    if(schedule_count == 0) out.println("  schedule: empty (set it at /schedule)");
+    else if(manual_override) out.println("  set by hand: schedule waits for its next time before sending again");
+    for(size_t i = 0; i < schedule_count; i++) {
+        const ScheduleEntry& e = schedule[i];
+        char days[8];
+        for(int d = 0; d < 7; d++) days[d] = (e.days & (1 << d)) ? "SMTWTFS"[d] : '-';
+        days[7] = 0;
+        out.printf("  %02u:%02u  %s  %u%%\n", (unsigned)(e.minute / 60), (unsigned)(e.minute % 60), days, (unsigned)e.level);
+    }
+}
+
 /* ------------------------------------------------------------------ commands (serial + HTTP) */
+
+/* Perceived brightness (0-100) to the dimmer level actually sent, on BRIGHTNESS_CURVE. */
+static uint8_t brightness_to_dimmer(uint8_t brightness) {
+    if(brightness == 0) return 0;
+    float d = 100.0f * (powf(BRIGHTNESS_CURVE, brightness / 100.0f) - 1.0f) / (BRIGHTNESS_CURVE - 1.0f);
+    long out = lroundf(d);
+    return (uint8_t)constrain(out, 1L, 100L); /* any brightness above 0 stays on */
+}
+
+/* Seconds as "3h 05m" (or "2d 4h" past a day). */
+static String span(uint32_t s) {
+    char buf[24];
+    if(s >= 86400) snprintf(buf, sizeof(buf), "%lud %luh", (unsigned long)(s / 86400), (unsigned long)(s % 86400 / 3600));
+    else snprintf(buf, sizeof(buf), "%luh %02lum", (unsigned long)(s / 3600), (unsigned long)(s % 3600 / 60));
+    return buf;
+}
+
+/* The DHCP lease, read from lwIP's client state. lwIP counts lease time in whole minutes
+ * (DHCP_COARSE_TIMER_SECS), so these are good to about a minute. The board asks to renew at
+ * the halfway point, so on a healthy network the expiry keeps moving out and the IP stays. */
+static volatile bool ddns_due = false; /* set on GOT_IP, sent from loop() by ddns_service() */
+
+static struct dhcp* sta_dhcp() {
+    esp_netif_t* nif = WiFi.STA.netif();
+    struct netif* lw = nif ? (struct netif*)esp_netif_get_netif_impl(nif) : nullptr;
+    return lw ? netif_dhcp_data(lw) : nullptr;
+}
+
+static void print_lease(Print& out) {
+    if(WiFi.status() != WL_CONNECTED) return;
+    struct dhcp* d = sta_dhcp();
+    if(!d || d->offered_t0_lease == 0) {
+        out.println("  lease: no DHCP lease (static IP?)");
+        return;
+    }
+    if(d->offered_t0_lease == 0xFFFFFFFFUL) {
+        out.println("  lease: never expires");
+        return;
+    }
+    uint32_t used = (uint32_t)d->lease_used * DHCP_COARSE_TIMER_SECS;
+    uint32_t left = used < d->offered_t0_lease ? d->offered_t0_lease - used : 0;
+    uint32_t renew = used < d->offered_t1_renew ? d->offered_t1_renew - used : 0;
+    out.printf("  lease: %s long, from DHCP server %s, last renewed %s ago\n", span(d->offered_t0_lease).c_str(),
+               ipaddr_ntoa(&d->server_ip_addr), span(used).c_str());
+    struct tm t;
+    char at[24] = "", rat[24] = "";
+    if(clock_now(t)) {
+        time_t now = time(nullptr), exp = now + left, ren = now + renew;
+        strftime(at, sizeof(at), " (%a %H:%M)", localtime_r(&exp, &t));
+        strftime(rat, sizeof(rat), " (%a %H:%M)", localtime_r(&ren, &t));
+    }
+    out.printf("  lease: expires in %s%s; asks to renew in %s%s\n", span(left).c_str(), at,
+               renew ? span(renew).c_str() : "0h 00m (renewing now)", rat);
+}
+
+static void print_wifi(Print& out) {
+    if(WiFi.status() == WL_CONNECTED) {
+        out.printf(
+            "  wifi: \"%s\" via %s, %d dBm, IP %s -> http://%s/\n", WIFI_SSID, WiFi.BSSIDstr().c_str(),
+            (int)WiFi.RSSI(), WiFi.localIP().toString().c_str(), WiFi.localIP().toString().c_str());
+    } else {
+        out.printf("  wifi: not connected to \"%s\" (still retrying)\n", WIFI_SSID);
+    }
+    out.printf("  this board's MAC: %s\n", WiFi.macAddress().c_str());
+    print_lease(out);
+}
 
 static void print_status(Print& out) {
     for(size_t i = 0; i < N_RADIOS; i++) {
@@ -564,18 +796,13 @@ static void print_status(Print& out) {
             (unsigned)(i + 1), z.name, z.hub[0], z.hub[1], z.hub[2], z.hub[3], z.zone);
     }
     out.printf("  repeats %u, sniff %s\n", (unsigned)repeats, sniff_radio ? "on" : "off");
-    if(WiFi.status() == WL_CONNECTED) {
-        out.printf(
-            "  wifi: \"%s\" %d dBm, http://%s/  (http://%s/)\n", WIFI_SSID, (int)WiFi.RSSI(),
-            WiFi.localIP().toString().c_str(), LOCAL_HOSTNAME);
-    } else {
-        out.println("  wifi: not connected");
-    }
+    print_clock(out);
+    print_wifi(out);
 }
 
 static void print_help(Print& out) {
-    out.println("commands: list | on | off | level <0-100> | repeats <1-50> | sniff [1|2] | bad");
-    out.println("over http: / is the control page; other paths are commands: /on  /off  /level/40  /repeats/30  /sniff/2  /log");
+    out.println("commands: list | wifi | on | off | level <0-100> | raw <0-100> | repeats <1-50> | sniff [1|2] | bad | schedule");
+    out.println("over http: / is the control page, /schedule the schedule; other paths are commands: /on  /off  /level/40  /repeats/30  /sniff/2  /log");
 }
 
 /* Runs one command line, the same whether it came from serial or HTTP; replies go to `out`. */
@@ -591,6 +818,14 @@ static void run_command(String line, Print& out) {
 
     if(cmd == "list") {
         print_status(out);
+        return;
+    }
+    if(cmd == "schedule") {
+        print_schedule(out);
+        return;
+    }
+    if(cmd == "wifi") {
+        print_wifi(out);
         return;
     }
     if(cmd == "sniff") {
@@ -618,19 +853,20 @@ static void run_command(String line, Print& out) {
         out.printf("bad-CRC packets now %s\n", sniff_show_bad ? "shown" : "hidden");
         return;
     }
-    uint8_t pct;
+    uint8_t pct; /* what the dimmer is sent */
     if(cmd == "on") {
         pct = 100;
     } else if(cmd == "off") {
         pct = 0;
-    } else if(cmd == "level") {
+    } else if(cmd == "level" || cmd == "raw") {
         long v = arg.toInt();
         /* toInt() returns 0 for non-numbers, so only accept a literal "0" as zero. */
         if(arg.length() == 0 || v < 0 || v > 100 || (v == 0 && arg != "0")) {
-            out.println("usage: level <0-100>   e.g. level 40");
+            out.printf("usage: %s <0-100>   e.g. %s 40\n", cmd.c_str(), cmd.c_str());
             return;
         }
-        pct = (uint8_t)v;
+        pct = cmd == "level" ? brightness_to_dimmer((uint8_t)v) : (uint8_t)v;
+        cmd += " " + String(v) + (cmd == "level" ? "%" : "");
     } else {
         print_help(out);
         return;
@@ -639,6 +875,10 @@ static void run_command(String line, Print& out) {
         out.println("no radio found, check wiring and reset");
         return;
     }
+
+    /* Set by hand: the schedule stops re-sending its own level until its next time comes up. */
+    manual_override = true;
+    pulses_left = 0;
 
     /* Every command goes to all zones; on/off ignore anything typed after them. */
     size_t zones[N_ZONES];
@@ -649,7 +889,7 @@ static void run_command(String line, Print& out) {
     uint32_t elapsed = millis() - t0;
     if(failures == 0) {
         out.printf(
-            "%s %u%%: sent to %u zones via %u radios (%lu ms)\n",
+            "%s: dimmer %u%%, sent to %u zones via %u radios (%lu ms)\n",
             cmd.c_str(), (unsigned)pct, (unsigned)N_ZONES, (unsigned)radios_ok(), (unsigned long)elapsed);
     } else {
         out.printf(
@@ -658,96 +898,115 @@ static void run_command(String line, Print& out) {
     }
 }
 
+/* Sends a scheduled brightness (0-100, perceived) to every zone. */
+static void schedule_send(uint8_t level, const char* why) {
+    if(radios_ok() == 0) return;
+    size_t zones[N_ZONES];
+    for(size_t i = 0; i < N_ZONES; i++) zones[i] = i;
+    uint32_t failures = send_level(zones, N_ZONES, brightness_to_dimmer(level));
+    Serial.printf("[schedule] %s: %u%%%s\n", why, (unsigned)level, failures ? " (some transmissions FAILED)" : "");
+}
+
+/* The level the schedule calls for at minute-of-week `mow`: the latest time at or before it,
+ * wrapping back into last week. -1 if the schedule is empty. */
+static int schedule_level_at(int mow) {
+    const int WEEK = 7 * 24 * 60;
+    int best = -1, best_age = WEEK;
+    for(size_t i = 0; i < schedule_count; i++) {
+        for(int d = 0; d < 7; d++) {
+            if(!(schedule[i].days & (1 << d))) continue;
+            int age = (mow - (d * 24 * 60 + schedule[i].minute) + WEEK) % WEEK;
+            if(age < best_age) {
+                best_age = age;
+                best = schedule[i].level;
+            }
+        }
+    }
+    return best;
+}
+
+/* Runs schedule entries as their minute comes up. Checks once a second; if the loop was
+ * busy (a long send) it catches up on up to 5 missed minutes, but a bigger jump (the clock
+ * being set at boot, or a DST change) only runs the current minute. A time that comes up
+ * clears manual_override and is sent SCHEDULE_PULSES times; otherwise, unless something was
+ * set by hand, the current level is re-sent every SCHEDULE_REFRESH_MIN minutes. */
+static void schedule_service() {
+    static uint32_t last_ms = 0;
+    static int last_mow = -1; /* minute of the week last checked, Sunday 00:00 = 0 */
+    static uint8_t pulse_level = 0;
+    static uint32_t pulse_ms = 0; /* when the last pulse went out */
+    static uint32_t sync_ms = 0; /* when the schedule last sent anything */
+    static bool synced = false; /* sent anything since boot */
+    if(millis() - last_ms < 1000) return;
+    last_ms = millis();
+    struct tm t;
+    if(!clock_now(t)) return;
+    const int WEEK = 7 * 24 * 60;
+    int mow = t.tm_wday * 24 * 60 + t.tm_hour * 60 + t.tm_min;
+    if(last_mow < 0) last_mow = (mow + WEEK - 1) % WEEK; /* first check: run this minute */
+
+    if(mow != last_mow) {
+        int gap = (mow - last_mow + WEEK) % WEEK;
+        if(gap > 5) gap = 1;
+        for(int k = gap - 1; k >= 0; k--) {
+            int m = (mow - k + WEEK) % WEEK;
+            int day = m / (24 * 60), minute = m % (24 * 60);
+            for(size_t i = 0; i < schedule_count; i++) {
+                const ScheduleEntry& e = schedule[i];
+                if(e.minute != minute || !(e.days & (1 << day))) continue;
+                char why[24];
+                snprintf(why, sizeof(why), "%s %02d:%02d", DAY_NAMES[day], minute / 60, minute % 60);
+                schedule_send(e.level, why);
+                manual_override = false;
+                pulse_level = e.level;
+                pulses_left = SCHEDULE_PULSES > 1 ? SCHEDULE_PULSES - 1 : 0;
+                pulse_ms = sync_ms = millis();
+                synced = true;
+            }
+        }
+        last_mow = mow;
+    }
+
+    if(pulses_left > 0 && millis() - pulse_ms >= SCHEDULE_PULSE_GAP_S * 1000UL) {
+        pulses_left--;
+        schedule_send(pulse_level, "repeat");
+        pulse_ms = sync_ms = millis();
+        return;
+    }
+
+    if(SCHEDULE_REFRESH_MIN > 0 && !manual_override && pulses_left == 0 &&
+       (!synced || millis() - sync_ms >= SCHEDULE_REFRESH_MIN * 60000UL)) {
+        int level = schedule_level_at(mow);
+        sync_ms = millis();
+        synced = true;
+        if(level >= 0) schedule_send((uint8_t)level, "refresh");
+    }
+}
+
 /* ------------------------------------------------------------------ HTTP */
 
 static WebServer server(80);
 static bool http_started = false;
 
-/* The control page at "/". It calls the same endpoints as curl: /on, /off, /level/<n>. */
-static const char PAGE[] PROGMEM = R"HTML(<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Lights</title>
-<style>
-  /* The Krotus page's look: red serif text on black, white accents. */
-  :root { color-scheme: dark; --red: red; --white: #fff; --line: #888; }
-  body { margin: 0; background: #000; color: var(--red);
-         font: 18px/1.4 "Times New Roman", Times, serif; }
-  main { max-width: 360px; margin: 0 auto; padding: 32px 16px; }
-  h1 { font-size: 40px; font-weight: bold; margin: 0 0 24px; }
-  .krotus { display: block; width: 100%; max-width: 287px; height: auto; margin: 0 auto 32px; }
-  .row { display: flex; gap: 12px; }
-  button { flex: 1; font: inherit; font-weight: bold; padding: 16px; border-radius: 0;
-           border: 2px solid var(--white); background: #000; color: var(--white); cursor: pointer; }
-  button:active { background: var(--white); color: #000; }
-  button:disabled, input:disabled { opacity: .5; }
-  label { display: flex; justify-content: space-between; margin: 32px 0 10px; }
-  #pct { color: var(--white); }
-  input[type=range] { width: 100%; accent-color: var(--red); }
-  hr { border: 0; border-top: 2px solid var(--line); margin: 28px 0 16px; }
-  #status { min-height: 1.4em; font-style: italic; }
-</style>
-</head>
-<body>
-<main>
-  <h1>Lights</h1>
-  <img class="krotus" src="/krotus.png" width="287" height="208" alt="Krotus">
-  <div class="row">
-    <button data-cmd="on">On</button>
-    <button data-cmd="off">Off</button>
-  </div>
-  <label for="level">Brightness <span id="pct">20%</span></label>
-  <input id="level" type="range" min="0" max="100" step="5" value="20">
-  <hr>
-  <div id="status"></div>
-</main>
-<script>
-  const status = document.getElementById("status");
-  const level = document.getElementById("level");
-  const pct = document.getElementById("pct");
-  const buttons = document.querySelectorAll("button");
-  const controls = [...buttons, level];
+/* The web files live in web/ and are compiled in with #embed (C23; GCC 15 allows it in C++).
+ * The Makefile points the compiler at web/ with --embed-dir; edit the files there, not here. */
 
-  /* The slider is perceptual, not linear: our eyes notice changes at low light far more than
-   * near full, so the dimmer level grows exponentially with slider position.
-   * Slider 0 -> 0%, 25 -> 9%, 50 -> 24%, 75 -> 51%, 100 -> 100%. A bigger CURVE bends harder. */
-  const CURVE = 10;
-  const toLevel = s => Math.round(100 * (Math.pow(CURVE, s / 100) - 1) / (CURVE - 1));
+/* The control page at "/" (web/index.html). It calls the same endpoints as curl: /on, /off,
+ * /level/<n>. The image on it is web/krotus.png. */
+static const uint8_t KROTUS_PNG[] = {
+#embed "krotus.png"
+};
 
-  async function send(path, busy, done) {
-    controls.forEach(c => c.disabled = true);
-    status.textContent = busy;
-    try {
-      const reply = (await (await fetch(path)).text()).trim();
-      status.textContent = /FAILED|no radio|usage/.test(reply) ? reply : done;
-    } catch (e) {
-      status.textContent = "Couldn't reach the controller. Are you on the same WiFi?";
-    }
-    controls.forEach(c => c.disabled = false);
-  }
+static const uint8_t PAGE[] = {
+#embed "index.html"
+};
 
-  /* On turns the lights on at the slider's brightness; Off turns them off. */
-  buttons.forEach(b => b.onclick = () => {
-    if (b.dataset.cmd === "on") {
-      const out = toLevel(Number(level.value));
-      send("/level/" + out, "Sending…",
-           "Lights on at " + level.value + "% (dimmer at " + out + "%).");
-    } else {
-      send("/off", "Sending…", "Lights off.");
-    }
-  });
-  level.oninput = () => pct.textContent = level.value + "%";
-  level.onchange = () => {
-    const out = toLevel(Number(level.value));
-    send("/level/" + out, "Sending…",
-         "Brightness set to " + level.value + "% (dimmer at " + out + "%).");
-  };
-</script>
-</body>
-</html>
-)HTML";
+/* The schedule page at "/schedule" (web/schedule.html). Same look as the control page. A list of times like an
+ * alarm clock, with a read-only week chart above it. It reads and replaces the whole schedule
+ * through /schedule/data each time one is saved or deleted. */
+static const uint8_t SCHEDULE_PAGE[] = {
+#embed "schedule.html"
+};
 
 /* Collects a command's reply for the HTTP response and echoes it to serial too. */
 class ReplyPrint : public Print {
@@ -770,12 +1029,30 @@ public:
 static void http_handle() {
     String path = server.uri();
     if(path == "/") {
-        server.send(200, "text/html", PAGE);
+        server.send_P(200, "text/html", (PGM_P)PAGE, sizeof(PAGE));
+        return;
+    }
+    if(path == "/schedule") {
+        server.send_P(200, "text/html", (PGM_P)SCHEDULE_PAGE, sizeof(SCHEDULE_PAGE));
+        return;
+    }
+    if(path == "/schedule/data") {
+        if(server.method() == HTTP_POST) {
+            String err;
+            if(!schedule_parse(server.arg("plain"), err)) {
+                server.send(400, "text/plain", err + "\n");
+                return;
+            }
+            Serial.printf("[http %s] schedule saved, %u times\n", server.client().remoteIP().toString().c_str(), (unsigned)schedule_count);
+        }
+        StreamString body;
+        schedule_write(body);
+        server.send(200, "text/plain", static_cast<const String&>(body));
         return;
     }
     if(path == "/krotus.png") {
         server.sendHeader("Cache-Control", "max-age=86400");
-        server.send_P(200, "image/png", (PGM_P)KROTUS_PNG, KROTUS_PNG_LEN);
+        server.send_P(200, "image/png", (PGM_P)KROTUS_PNG, sizeof(KROTUS_PNG));
         return;
     }
     if(path == "/log") {
@@ -806,7 +1083,6 @@ static void http_handle() {
 }
 
 static void http_start() {
-    if(MDNS.begin(MDNS_NAME)) MDNS.addService("http", "tcp", 80);
     server.onNotFound(http_handle);
     server.begin();
     http_started = true;
@@ -846,11 +1122,21 @@ static void wifi_start() {
         [](WiFiEvent_t, WiFiEventInfo_t) {
             Serial.printf(
                 "wifi: connected to %s (%d dBm), IP %s, http://%s/\n", WiFi.BSSIDstr().c_str(),
-                (int)WiFi.RSSI(), WiFi.localIP().toString().c_str(), LOCAL_HOSTNAME);
+                (int)WiFi.RSSI(), WiFi.localIP().toString().c_str(), WiFi.localIP().toString().c_str());
+            ddns_due = true;
         },
         ARDUINO_EVENT_WIFI_STA_GOT_IP);
 
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    /* Clock for the schedule. SNTP keeps retrying in the background until the network is up. */
+    sntp_set_time_sync_notification_cb([](struct timeval*) {
+        struct tm t;
+        if(!clock_now(t)) return;
+        char buf[40];
+        strftime(buf, sizeof(buf), "%a %Y-%m-%d %H:%M:%S %Z", &t);
+        Serial.printf("clock: set over NTP, %s\n", buf);
+    });
+    configTzTime(TIME_ZONE, "pool.ntp.org", "time.google.com", "time.nist.gov");
     Serial.printf("wifi: connecting to \"%s\"", WIFI_SSID);
     uint32_t t0 = millis();
     while(WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) {
@@ -862,6 +1148,34 @@ static void wifi_start() {
         Serial.println("wifi: not connected yet, will keep retrying in the background");
     }
     http_start();
+}
+
+/* ------------------------------------------------------------------ ddns */
+
+/* Tell the ddns/ server our IP: on every GOT_IP (boot, reconnect, new address) and whenever the
+ * DHCP lease renews, which shows up as lwIP's lease_used counter going back down. */
+static void ddns_service() {
+    if(!DDNS_URL[0] || WiFi.status() != WL_CONNECTED) return;
+    static uint16_t last_used = 0;
+    struct dhcp* d = sta_dhcp();
+    if(d) {
+        if(d->lease_used < last_used) ddns_due = true;
+        last_used = d->lease_used;
+    }
+    if(!ddns_due) return;
+    ddns_due = false;
+    /* https is accepted with any certificate: no CA bundle to keep up to date, at the cost of
+     * trusting whoever answers. */
+    WiFiClientSecure tls;
+    WiFiClient plain;
+    tls.setInsecure();
+    String url = String(DDNS_URL) + "/update-ip?pwd=" + DDNS_TOKEN;
+    HTTPClient http;
+    http.setTimeout(3000);
+    http.begin(url.startsWith("https") ? (WiFiClient&)tls : plain, url);
+    int code = http.POST(WiFi.localIP().toString());
+    http.end();
+    Serial.printf("ddns: posted %s, HTTP %d\n", WiFi.localIP().toString().c_str(), code);
 }
 
 /* ------------------------------------------------------------------ main */
@@ -884,6 +1198,7 @@ void setup() {
                 "radio %u: CC1101 not responding - check wiring (3.3 V, SPI pins, CS)\n", (unsigned)(i + 1));
         }
     }
+    schedule_load();
     wifi_start();
     print_status(Serial);
     print_help(Serial);
@@ -891,6 +1206,8 @@ void setup() {
 
 void loop() {
     sniff_service();
+    schedule_service();
+    ddns_service();
     if(http_started) server.handleClient();
 
     static String buf;

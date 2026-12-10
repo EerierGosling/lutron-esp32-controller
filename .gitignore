@@ -1,3 +1,6 @@
 wifi_secrets.h
 build/
 backups/
+ddns/update-token.txt
+ddns/read-token.txt
+ddns/current-ip.txt

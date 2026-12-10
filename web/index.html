@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lights</title>
+<style>
+  /* The Krotus page's look: red serif text on black, white accents. */
+  :root { color-scheme: dark; --red: red; --white: #fff; --line: #888; }
+  body { margin: 0; background: #000; color: var(--red);
+         font: 18px/1.4 "Times New Roman", Times, serif; }
+  main { max-width: 360px; margin: 0 auto; padding: 32px 16px; }
+  h1 { font-size: 40px; font-weight: bold; margin: 0 0 24px; }
+  .krotus { display: block; width: 100%; max-width: 287px; height: auto; margin: 0 auto 32px; }
+  .row { display: flex; gap: 12px; }
+  button { flex: 1; font: inherit; font-weight: bold; padding: 16px; border-radius: 0;
+           border: 2px solid var(--white); background: #000; color: var(--white); cursor: pointer; }
+  button:active { background: var(--white); color: #000; }
+  button:disabled, input:disabled { opacity: .5; }
+  label { display: flex; justify-content: space-between; margin: 32px 0 10px; }
+  #pct { color: var(--white); }
+  input[type=range] { width: 100%; accent-color: var(--red); }
+  hr { border: 0; border-top: 2px solid var(--line); margin: 28px 0 16px; }
+  #status { min-height: 1.4em; font-style: italic; }
+  .foot { margin: 40px 0 0; text-align: center; font-size: 15px; }
+  .foot a { color: var(--line); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Lights</h1>
+  <img class="krotus" src="/krotus.png" width="287" height="208" alt="Krotus">
+  <div class="row">
+    <button data-cmd="on">On</button>
+    <button data-cmd="off">Off</button>
+  </div>
+  <label for="level">Brightness <span id="pct">20%</span></label>
+  <input id="level" type="range" min="0" max="100" step="5" value="20">
+  <hr>
+  <div id="status"></div>
+  <p class="foot"><a href="/schedule">schedule</a></p>
+</main>
+<script>
+  const status = document.getElementById("status");
+  const level = document.getElementById("level");
+  const pct = document.getElementById("pct");
+  const buttons = document.querySelectorAll("button");
+  const controls = [...buttons, level];
+
+  /* The slider sends brightness as-is; the controller turns it into a dimmer level on its
+   * brightness curve (see brightness_to_dimmer in the sketch). */
+  async function send(path, busy, done) {
+    controls.forEach(c => c.disabled = true);
+    status.textContent = busy;
+    try {
+      const reply = (await (await fetch(path)).text()).trim();
+      status.textContent = /FAILED|no radio|usage/.test(reply) ? reply : done;
+    } catch (e) {
+      status.textContent = "Couldn't reach the controller. Are you on the same WiFi?";
+    }
+    controls.forEach(c => c.disabled = false);
+  }
+
+  /* On turns the lights on at the slider's brightness; Off turns them off. */
+  buttons.forEach(b => b.onclick = () => {
+    if (b.dataset.cmd === "on") {
+      send("/level/" + level.value, "Sending…", "Lights on at " + level.value + "%.");
+    } else {
+      send("/off", "Sending…", "Lights off.");
+    }
+  });
+  level.oninput = () => pct.textContent = level.value + "%";
+  level.onchange = () =>
+    send("/level/" + level.value, "Sending…", "Brightness set to " + level.value + "%.");
+</script>
+</body>
+</html>
