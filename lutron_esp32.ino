@@ -13,8 +13,8 @@
  *   sniff 2        same, but listen on radio 2 instead of radio 1
  *   bad             while sniffing, also show packets whose CRC failed (off by default)
  *
- * Over WiFi (network set in wifi_secrets.h; by default the board makes its own), open
- * http://lutron.local/ for a simple control page: On, Off and a brightness slider. The same
+ * Over WiFi (the board joins the network set in wifi_secrets.h and prints its IP), open
+ * http://lutron.local/ or http://<that IP>/ for a simple control page: On, Off and a brightness slider. The same
  * commands also work as URLs, where the path is the command and the reply is plain text:
  *   curl http://lutron.local/on        curl http://lutron.local/level/40
  *   curl http://lutron.local/sniff     curl http://lutron.local/log   (recent sniffed packets)
@@ -35,21 +35,12 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
-#include <DNSServer.h>
 #include "lutron-flipper/cca_codec.h"
 #include "krotus_png.h" /* the image on the control page */
-#include "wifi_secrets.h" /* AP_SSID / AP_PASSWORD (own network), WIFI_SSID / WIFI_PASSWORD (join) */
-#ifndef AP_SSID
-#define AP_SSID ""
-#define AP_PASSWORD ""
-#endif
-#ifndef WIFI_SSID
-#define WIFI_SSID ""
-#define WIFI_PASSWORD ""
-#endif
+#include "wifi_secrets.h" /* WIFI_SSID / WIFI_PASSWORD: the network to join */
+static_assert(sizeof(WIFI_SSID) > 1, "set WIFI_SSID in wifi_secrets.h");
 
-/* The board answers at http://lutron.local/ as well as its IP address. On its own network it
- * answers both mDNS (Apple devices) and plain DNS (Android, Windows) for this name. */
+/* The board answers at http://lutron.local/ (mDNS) as well as its IP address. */
 #define MDNS_NAME "lutron"
 #define LOCAL_HOSTNAME MDNS_NAME ".local"
 
@@ -573,12 +564,10 @@ static void print_status(Print& out) {
             (unsigned)(i + 1), z.name, z.hub[0], z.hub[1], z.hub[2], z.hub[3], z.zone);
     }
     out.printf("  repeats %u, sniff %s\n", (unsigned)repeats, sniff_radio ? "on" : "off");
-    if(WiFi.getMode() == WIFI_AP) {
+    if(WiFi.status() == WL_CONNECTED) {
         out.printf(
-            "  wifi: own network \"%s\", %u connected, http://%s/ (http://%s/)\n", AP_SSID,
-            (unsigned)WiFi.softAPgetStationNum(), LOCAL_HOSTNAME, WiFi.softAPIP().toString().c_str());
-    } else if(WiFi.status() == WL_CONNECTED) {
-        out.printf("  wifi: http://%s/  (http://%s.local/)\n", WiFi.localIP().toString().c_str(), MDNS_NAME);
+            "  wifi: \"%s\" %d dBm, http://%s/  (http://%s/)\n", WIFI_SSID, (int)WiFi.RSSI(),
+            WiFi.localIP().toString().c_str(), LOCAL_HOSTNAME);
     } else {
         out.println("  wifi: not connected");
     }
@@ -673,7 +662,6 @@ static void run_command(String line, Print& out) {
 
 static WebServer server(80);
 static bool http_started = false;
-static DNSServer dns_server; /* answers lutron.local on the board's own network */
 
 /* The control page at "/". It calls the same endpoints as curl: /on, /off, /level/<n>. */
 static const char PAGE[] PROGMEM = R"HTML(<!doctype html>
@@ -735,7 +723,7 @@ static const char PAGE[] PROGMEM = R"HTML(<!doctype html>
       const reply = (await (await fetch(path)).text()).trim();
       status.textContent = /FAILED|no radio|usage/.test(reply) ? reply : done;
     } catch (e) {
-      status.textContent = "Couldn't reach the controller. Are you on its WiFi?";
+      status.textContent = "Couldn't reach the controller. Are you on the same WiFi?";
     }
     controls.forEach(c => c.disabled = false);
   }
@@ -825,45 +813,24 @@ static void http_start() {
 }
 
 static void wifi_start() {
-    if(strlen(AP_SSID) > 0) {
-        /* The board's own network: no router needed. */
-        WiFi.mode(WIFI_AP);
-        if(!WiFi.softAP(AP_SSID, AP_PASSWORD)) {
-            Serial.println("wifi: couldn't start own network (AP_PASSWORD must be 8-63 characters)");
-            return;
-        }
-        /* Hand joining devices the board itself as their DNS server, so plain DNS lookups of
-         * lutron.local reach dns_server below. (mDNS covers devices that use that instead.) */
-        IPAddress ip(192, 168, 4, 1);
-        if(!WiFi.softAPConfig(ip, ip, IPAddress(255, 255, 255, 0), IPAddress((uint32_t)0), ip)) {
-            Serial.println("wifi: couldn't set the network's DNS; use http://192.168.4.1/");
-        }
-        dns_server.start(53, LOCAL_HOSTNAME, ip);
-        Serial.printf(
-            "wifi: own network \"%s\" is up. join it, then open http://%s/ (or http://%s/)\n",
-            AP_SSID, LOCAL_HOSTNAME, WiFi.softAPIP().toString().c_str());
-        http_start();
-        return;
-    }
-    if(strlen(WIFI_SSID) == 0) {
-        Serial.println("wifi: no network set in wifi_secrets.h, serial only");
-        return;
-    }
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);
-    /* Can we see the network, and on what security? (The ESP32 only sees 2.4 GHz.) */
+    /* By default the ESP32 joins the first access point it finds with this name. Scan every
+     * channel and pick the strongest instead (matters with several APs / mesh nodes). */
+    WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+    WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+
+    /* Which access points carry the network, and how strong? (The ESP32 only sees 2.4 GHz.) */
     int found = WiFi.scanNetworks();
     /* Read after the scan: the WiFi driver reports 00:00:00:00:00:00 until it has started. */
     Serial.printf("wifi: this board's MAC address is %s\n", WiFi.macAddress().c_str());
-    bool seen = false;
+    int seen = 0;
     for(int i = 0; i < found; i++) {
-        if(WiFi.SSID(i) == WIFI_SSID) {
-            seen = true;
-            Serial.printf(
-                "wifi: sees \"%s\" on channel %d, %d dBm, security type %d\n", WIFI_SSID,
-                (int)WiFi.channel(i), (int)WiFi.RSSI(i), (int)WiFi.encryptionType(i));
-            break;
-        }
+        if(WiFi.SSID(i) != WIFI_SSID) continue;
+        seen++;
+        Serial.printf(
+            "wifi: sees \"%s\" at %s, channel %d, %d dBm, security type %d\n", WIFI_SSID,
+            WiFi.BSSIDstr(i).c_str(), (int)WiFi.channel(i), (int)WiFi.RSSI(i), (int)WiFi.encryptionType(i));
     }
     if(!seen) Serial.printf("wifi: \"%s\" not visible on 2.4 GHz (%d networks seen)\n", WIFI_SSID, found);
     WiFi.scanDelete();
@@ -874,9 +841,12 @@ static void wifi_start() {
             Serial.printf("wifi: disconnected, reason %u\n", (unsigned)info.wifi_sta_disconnected.reason);
         },
         ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+    /* Fires on every (re)connect, so the IP is reported even if it changes later. */
     WiFi.onEvent(
         [](WiFiEvent_t, WiFiEventInfo_t) {
-            Serial.printf("wifi: connected, http://%s/\n", WiFi.localIP().toString().c_str());
+            Serial.printf(
+                "wifi: connected to %s (%d dBm), IP %s, http://%s/\n", WiFi.BSSIDstr().c_str(),
+                (int)WiFi.RSSI(), WiFi.localIP().toString().c_str(), LOCAL_HOSTNAME);
         },
         ARDUINO_EVENT_WIFI_STA_GOT_IP);
 
@@ -888,9 +858,7 @@ static void wifi_start() {
         Serial.print('.');
     }
     Serial.println();
-    if(WiFi.status() == WL_CONNECTED) {
-        Serial.printf("wifi: connected, http://%s/\n", WiFi.localIP().toString().c_str());
-    } else {
+    if(WiFi.status() != WL_CONNECTED) {
         Serial.println("wifi: not connected yet, will keep retrying in the background");
     }
     http_start();
