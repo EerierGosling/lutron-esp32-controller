@@ -5,6 +5,7 @@
  * transmit-only, with the zones hardcoded below and commands typed over USB serial (115200).
  *
  *   list            show the zones and radios
+ *   state           what the lights were last set to: "on 40", "off 40" or "unknown"
  *   on              every zone on (100%)
  *   off             every zone off
  *   level 40        every zone to 40% brightness (0-100, perceptual; see brightness_to_dimmer)
@@ -801,8 +802,52 @@ static void print_status(Print& out) {
 }
 
 static void print_help(Print& out) {
-    out.println("commands: list | wifi | on | off | level <0-100> | raw <0-100> | repeats <1-50> | sniff [1|2] | bad | schedule");
-    out.println("over http: / is the control page, /schedule the schedule; other paths are commands: /on  /off  /level/40  /repeats/30  /sniff/2  /log");
+    out.println("commands: list | wifi | state | on | off | level <0-100> | raw <0-100> | repeats <1-50> | sniff [1|2] | bad | schedule");
+    out.println("over http: / is the control page, /schedule the schedule; other paths are commands: /on  /off  /level/40  /repeats/30  /sniff/2  /log  /state");
+}
+
+/* Dimmer level back to perceived brightness (the inverse of brightness_to_dimmer), for `raw`. */
+static uint8_t dimmer_to_brightness(uint8_t dimmer) {
+    if(dimmer == 0) return 0;
+    float b = 100.0f * logf(1.0f + dimmer * (BRIGHTNESS_CURVE - 1.0f) / 100.0f) / logf(BRIGHTNESS_CURVE);
+    return (uint8_t)constrain(lroundf(b), 1L, 100L);
+}
+
+/* What the lights were last told, by hand or by the schedule, so the control page can show it.
+ * `light_level` is the last brightness they were on at (kept through an off, so On brings that
+ * back); `light_known` is false until anything has been sent since the first boot. Kept in
+ * flash, so a reset doesn't lose it; written only when it changes (the schedule re-sends the
+ * same level every few minutes). Nothing is heard back from the lights, so this is what was
+ * sent, not a reading: a wall switch or the Lutron app changing them isn't seen. */
+static bool light_known = false;
+static bool light_on = false;
+static uint8_t light_level = 20;
+
+static void state_load() {
+    if(!prefs.isKey("light")) return;
+    uint8_t v[2];
+    if(prefs.getBytes("light", v, sizeof(v)) != sizeof(v)) return;
+    light_known = true;
+    light_on = v[0] != 0;
+    light_level = v[1];
+}
+
+/* Records a brightness (0-100, perceived; 0 is off) that was just sent. */
+static void state_set(uint8_t brightness) {
+    bool on = brightness > 0;
+    uint8_t level = on ? brightness : light_level;
+    if(light_known && on == light_on && level == light_level) return;
+    light_known = true;
+    light_on = on;
+    light_level = level;
+    uint8_t v[2] = {(uint8_t)on, level};
+    prefs.putBytes("light", v, sizeof(v));
+}
+
+/* "on 40", "off 40" (off, and 40 is the brightness On would go back to) or "unknown". */
+static void state_write(Print& out) {
+    if(!light_known) out.println("unknown");
+    else out.printf("%s %u\n", light_on ? "on" : "off", (unsigned)light_level);
 }
 
 /* Runs one command line, the same whether it came from serial or HTTP; replies go to `out`. */
@@ -853,11 +898,16 @@ static void run_command(String line, Print& out) {
         out.printf("bad-CRC packets now %s\n", sniff_show_bad ? "shown" : "hidden");
         return;
     }
+    if(cmd == "state") {
+        state_write(out);
+        return;
+    }
     uint8_t pct; /* what the dimmer is sent */
+    uint8_t brightness; /* the same, as perceived brightness, for state_set */
     if(cmd == "on") {
-        pct = 100;
+        pct = brightness = 100;
     } else if(cmd == "off") {
-        pct = 0;
+        pct = brightness = 0;
     } else if(cmd == "level" || cmd == "raw") {
         long v = arg.toInt();
         /* toInt() returns 0 for non-numbers, so only accept a literal "0" as zero. */
@@ -866,6 +916,7 @@ static void run_command(String line, Print& out) {
             return;
         }
         pct = cmd == "level" ? brightness_to_dimmer((uint8_t)v) : (uint8_t)v;
+        brightness = cmd == "level" ? (uint8_t)v : dimmer_to_brightness(pct);
         cmd += " " + String(v) + (cmd == "level" ? "%" : "");
     } else {
         print_help(out);
@@ -887,6 +938,7 @@ static void run_command(String line, Print& out) {
     uint32_t t0 = millis();
     uint32_t failures = send_level(zones, N_ZONES, pct);
     uint32_t elapsed = millis() - t0;
+    state_set(brightness);
     if(failures == 0) {
         out.printf(
             "%s: dimmer %u%%, sent to %u zones via %u radios (%lu ms)\n",
@@ -904,6 +956,7 @@ static void schedule_send(uint8_t level, const char* why) {
     size_t zones[N_ZONES];
     for(size_t i = 0; i < N_ZONES; i++) zones[i] = i;
     uint32_t failures = send_level(zones, N_ZONES, brightness_to_dimmer(level));
+    state_set(level);
     Serial.printf("[schedule] %s: %u%%%s\n", why, (unsigned)level, failures ? " (some transmissions FAILED)" : "");
 }
 
@@ -1199,6 +1252,7 @@ void setup() {
         }
     }
     schedule_load();
+    state_load();
     wifi_start();
     print_status(Serial);
     print_help(Serial);

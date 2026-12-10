@@ -55,6 +55,7 @@
     try {
       const reply = (await (await fetch(path)).text()).trim();
       status.textContent = /FAILED|no radio|usage/.test(reply) ? reply : done;
+      if (!/no radio|usage/.test(reply)) await load(false);
     } catch (e) {
       status.textContent = "Couldn't reach the controller. Are you on the same WiFi?";
     }
@@ -70,6 +71,22 @@
     }
   });
   level.oninput = () => pct.textContent = level.value + "%";
+
+  /* The slider starts where the lights were last set (by hand or by the schedule), not at a
+   * made-up default. /state replies "on 40", "off 40" (40 is what On goes back to) or "unknown"
+   * if nothing has been sent since the first boot. It's what was sent, not a reading. */
+  async function load(showStatus) {
+    try {
+      const [state, n] = (await (await fetch("/state")).text()).trim().split(" ");
+      if (state !== "on" && state !== "off") return;
+      level.value = n;
+      pct.textContent = n + "%";
+      if (showStatus) status.textContent = state === "on" ? "Lights are on at " + n + "%." : "Lights are off.";
+    } catch (e) {}
+  }
+  load(true);
+  /* Coming back to the tab later: the schedule may have changed things meanwhile. */
+  document.onvisibilitychange = () => { if (!document.hidden) load(true); };
   level.onchange = () =>
     send("/level/" + level.value, "Sending…", "Brightness set to " + level.value + "%.");
 </script>
